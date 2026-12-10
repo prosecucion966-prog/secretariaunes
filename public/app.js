@@ -98,7 +98,7 @@ const ESTADOS_VE = [
 ];
 const ESTADOS_NORMALIZADOS = new Map(ESTADOS_VE.map((nombreEstado) => [norm(nombreEstado), nombreEstado]));
 
-let estado = { meta: {}, nucleos: [], semanas: [1], resumen: {}, alertas: [] };
+let estado = { version: 1, meta: {}, nucleos: [], semanas: [1], resumen: {}, alertas: [] };
 const vista = { q: '', soloAlertas: false, orden: { campo: 'nucleo', dir: 1 }, semana: 'general' };
 let importacion = { filas: [], errores: [], meta: null, columnas: null, formato: null, semana: 1 };
 let panelActivo = 'resumen';
@@ -139,8 +139,12 @@ function leerNumero(valor) {
   if (valor === null || valor === undefined || valor === '') return 0;
   let s = String(valor).trim().replace(/\s/g, '');
   if (s === '') return 0;
+  // Punto de miles: 1.367 -> 1367
   if (/^\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, '');
+  // Coma de miles: 1,367 -> 1367
   if (/^\d{1,3}(,\d{3})+$/.test(s)) s = s.replace(/,/g, '');
+  // Decimal residual: 1367,5 -> 1367
+  if (/^\d+[.,]\d+$/.test(s)) s = s.replace(/[.,]\d+$/, '');
   if (!/^\d+$/.test(s)) return NaN;
   const n = Number(s);
   return Number.isSafeInteger(n) ? n : NaN;
@@ -164,19 +168,20 @@ function selloLegible(iso) {
 
 /* =========================================================
    Modo localStorage (despliegue estático en Vercel)
-   Cuando no hay servidor Node, los datos se guardan en
-   el navegador con las mismas operaciones de la API.
    ========================================================= */
 
 const LOCAL_KEY = 'unes-aspirantes-v1';
+const LOCAL_VERSION_KEY = 'unes-aspirantes-version';
 
 function estadoVacio() {
   return {
+    version: 1,
     meta: {
-      institucion: 'Universidad Nacional Experimental de la Seguridad',
-      titulo: 'Reporte de aspirantes',
+      institucion: 'UNIVERSIDAD NACIONAL EXPERIMENTAL DE LA SEGURIDAD',
+      titulo: 'Reporte numérico general de las y los aspirantes que iniciaron exámenes de admisión',
       proceso: 'Sin proceso',
       fecha: '',
+      fuente: '',
       actualizado: ''
     },
     nucleos: []
@@ -263,19 +268,34 @@ function calcularAlertasLocalStore(nucleos) {
 async function localLeer() {
   try {
     const bruto = localStorage.getItem(LOCAL_KEY);
+    const versionGuardada = localStorage.getItem(LOCAL_VERSION_KEY);
+
+    let remoto = null;
+    try {
+      const respuesta = await fetch('/data/datos.json', { cache: 'no-store' });
+      if (respuesta.ok) remoto = await respuesta.json();
+    } catch (e) { /* sin red o sin archivo */ }
+
     if (bruto) {
-      const estado = JSON.parse(bruto);
-      if (estado && Array.isArray(estado.nucleos)) return estado;
-    }
-    /* Precarga automática desde archivo estático en modo Vercel (sin servidor) */
-    const respuesta = await fetch('/data/datos.json');
-    if (respuesta.ok) {
-      const brutoJson = await respuesta.text();
-      const datos = JSON.parse(brutoJson);
-      if (datos && Array.isArray(datos.nucleos)) {
-        localGuardar(datos);
-        return datos;
+      const local = JSON.parse(bruto);
+      const versionRemota = remoto && remoto.version != null ? String(remoto.version) : null;
+      const fuenteRemota = remoto && remoto.meta ? remoto.meta.fuente : null;
+      const fuenteLocal = local && local.meta ? local.meta.fuente : null;
+      const versionDistinta = versionRemota !== null && versionRemota !== versionGuardada;
+      const fuenteDistinta = fuenteRemota && fuenteRemota !== fuenteLocal;
+
+      if (remoto && Array.isArray(remoto.nucleos) && (versionDistinta || fuenteDistinta)) {
+        localGuardar(remoto);
+        localStorage.setItem(LOCAL_VERSION_KEY, String(remoto.version || '1'));
+        return remoto;
       }
+      if (local && Array.isArray(local.nucleos)) return local;
+    }
+
+    if (remoto && Array.isArray(remoto.nucleos)) {
+      localGuardar(remoto);
+      localStorage.setItem(LOCAL_VERSION_KEY, String(remoto.version || '1'));
+      return remoto;
     }
   } catch (e) { /* ignora errores de almacenamiento o red */ }
   const vacio = estadoVacio();
@@ -285,8 +305,13 @@ async function localLeer() {
 
 function localGuardar(estado) {
   try {
-    const copia = { ...estado, meta: { ...estado.meta, actualizado: new Date().toISOString() } };
+    const copia = {
+      version: estado.version || 1,
+      ...estado,
+      meta: { ...estado.meta, actualizado: new Date().toISOString() }
+    };
     localStorage.setItem(LOCAL_KEY, JSON.stringify(copia));
+    if (copia.version != null) localStorage.setItem(LOCAL_VERSION_KEY, String(copia.version));
   } catch (e) { /* ignora errores de almacenamiento */ }
 }
 
@@ -310,14 +335,14 @@ async function apiLocal(ruta, opciones = {}) {
 
   /* GET /api/estado */
   if (ruta === '/api/estado' && metodo === 'GET') {
-    const resultado = {
+    return {
+      version: estado.version || 1,
       meta: estado.meta,
       nucleos,
       semanas: Array.from(new Set(nucleos.map((r) => Number(r.semana) || 1))).sort((a, b) => a - b),
       resumen: calcularResumenLocalStore(nucleos),
       alertas: calcularAlertasLocalStore(nucleos)
     };
-    return resultado;
   }
 
   /* GET /api/meta */
@@ -328,7 +353,7 @@ async function apiLocal(ruta, opciones = {}) {
   /* PUT /api/meta */
   if (ruta === '/api/meta' && metodo === 'PUT') {
     const nuevo = { ...estado.meta };
-    for (const clave of ['institucion', 'titulo', 'proceso', 'fecha']) {
+    for (const clave of ['institucion', 'titulo', 'proceso', 'fecha', 'fuente']) {
       if (cuerpo[clave] !== undefined) nuevo[clave] = String(cuerpo[clave] == null ? '' : cuerpo[clave]).trim();
     }
     nuevo.actualizado = new Date().toISOString();
@@ -396,15 +421,36 @@ async function apiLocal(ruta, opciones = {}) {
   /* POST /api/semanas */
   if (ruta === '/api/semanas' && metodo === 'POST') {
     const semana = Number(cuerpo.semana) || 1;
-    if (nucleos.some((r) => Number(r.semana) === semana)) throw new Error(`La semana ${semana} ya existe.`);
+    if (nucleos.some((r) => Number(r.semana) === semana)) {
+      throw new Error(`La semana ${semana} ya existe.`);
+    }
     const nombres = Array.from(new Set(nucleos.map((r) => r.nucleo)));
+    const copiarDe = cuerpo.copiarDe ? Number(cuerpo.copiarDe) : null;
     const nuevas = nombres.map((nombre) => {
       const fila = { id: crypto.randomUUID(), semana, nucleo: nombre };
-      for (const c of CAMPOS) fila[c] = 0;
+      if (copiarDe) {
+        const origen = nucleos.find((r) => Number(r.semana) === copiarDe && norm(r.nucleo) === norm(nombre));
+        for (const c of CAMPOS) fila[c] = origen ? Number(origen[c]) || 0 : 0;
+      } else {
+        for (const c of CAMPOS) fila[c] = 0;
+      }
       return fila;
     });
-    localGuardar({ ...estado, nucleos: [...nucleos, ...nuevas] });
-    return { ok: true, semana, creados: nuevas.length };
+    const nuevoEstado = { ...estado, nucleos: [...nucleos, ...nuevas] };
+    localGuardar(nuevoEstado);
+    return {
+      ok: true,
+      semana,
+      creados: nuevas.length,
+      estado: {
+        version: nuevoEstado.version || 1,
+        meta: nuevoEstado.meta,
+        nucleos: nuevoEstado.nucleos,
+        semanas: Array.from(new Set(nuevoEstado.nucleos.map((r) => Number(r.semana) || 1))).sort((a, b) => a - b),
+        resumen: calcularResumenLocalStore(nuevoEstado.nucleos),
+        alertas: calcularAlertasLocalStore(nuevoEstado.nucleos)
+      }
+    };
   }
 
   /* GET /api/respaldos */
@@ -424,7 +470,6 @@ async function api(ruta, opciones = {}) {
   try {
     return await apiRemoto(ruta, opciones);
   } catch (error) {
-    /* Fallback a localStorage cuando no hay servidor (Vercel estático) */
     return await apiLocal(ruta, opciones);
   }
 }
@@ -439,9 +484,7 @@ async function apiRemoto(ruta, opciones = {}) {
   let datos = null;
   try {
     datos = await respuesta.json();
-  } catch (e) {
-    /* respuesta sin JSON */
-  }
+  } catch (e) { /* respuesta sin JSON */ }
   if (!respuesta.ok) {
     const error = new Error((datos && datos.error) || `Error ${respuesta.status}`);
     error.detalle = datos && datos.errores ? datos.errores : null;
@@ -627,12 +670,13 @@ function renderMeta() {
   const meta = estado.meta || {};
   $('#brandSub').textContent = meta.institucion || 'Universidad Nacional Experimental de la Seguridad';
   $('#chipProceso').textContent = meta.proceso || 'Sin proceso';
-  $('#chipFecha').textContent = fechaLegible(meta.fecha);
+  $('#chipFecha').textContent = meta.fecha ? fechaLegible(meta.fecha) : 'Sin fecha';
   $('#impTitulo').textContent = meta.titulo || 'Reporte de aspirantes';
   $('#impInstitucion').textContent = meta.institucion || '';
   $('#impProceso').textContent = [
     meta.proceso,
     meta.fecha ? `Fecha: ${fechaLegible(meta.fecha)}` : '',
+    meta.fuente ? `Fuente: ${meta.fuente}` : '',
     etiquetaSemana()
   ].filter(Boolean).join(' · ');
   document.title = `Control de Aspirantes · ${meta.proceso || 'UNES'}`;
@@ -640,10 +684,12 @@ function renderMeta() {
 }
 
 function actualizarSello() {
-  const sello = selloLegible(estado.meta && estado.meta.actualizado);
+  const meta = estado.meta || {};
+  const sello = selloLegible(meta.actualizado);
+  const fuente = meta.fuente ? ` · Fuente: <code>${esc(meta.fuente)}</code>` : '';
   $('#pieEstado').innerHTML = sello
-    ? `Datos guardados en <code>data/datos.json</code> · Actualizado ${esc(sello)}`
-    : 'Datos guardados en <code>data/datos.json</code>';
+    ? `Datos guardados en <code>data/datos.json</code>${fuente} · Actualizado ${esc(sello)}`
+    : `Datos guardados en <code>data/datos.json</code>${fuente}`;
 }
 
 /* ---------------------------------------------------------
@@ -654,16 +700,17 @@ function renderSemanas() {
   const select = $('#filtroSemana');
   if (!select) return;
   const semanas = semanasDisponibles();
-  select.innerHTML = `
-    <option value="general">General · todas las semanas</option>
-    ${semanas.map((numero) => `<option value="${numero}">Semana ${numero}</option>`).join('')}
-  `;
+  const opciones = ['<option value="general">General · todas las semanas</option>'];
+  for (const numero of semanas) opciones.push(`<option value="${numero}">Semana ${numero}</option>`);
+  select.innerHTML = opciones.join('');
   select.value = String(vista.semana);
+
   const t = calcularResumenLocal();
   const nota = $('#semanaNota');
   if (nota) {
+    const registros = Array.isArray(estado.nucleos) ? estado.nucleos.length : 0;
     nota.textContent = esGeneral()
-      ? `${fmt.format(t.registros)} registro(s) · ${fmt.format(t.nucleos)} núcleo(s) · ${fmt.format(t.semanas)} semana(s)`
+      ? `${fmt.format(registros)} registro(s) · ${fmt.format(t.nucleos)} núcleo(s) · ${fmt.format(semanas.length)} semana(s)`
       : `${fmt.format(t.nucleos)} núcleo(s) en la semana ${vista.semana}`;
   }
   const btn = $('#btnAgregar');
@@ -677,48 +724,13 @@ function renderSemanas() {
 function renderKPIs() {
   const t = calcularResumenLocal();
   const tarjetas = [
-    {
-      etiqueta: 'Núcleos',
-      valor: fmt.format(t.nucleos),
-      sub: esGeneral() ? 'Núcleos únicos en todas las semanas' : `Núcleos de la semana ${vista.semana}`,
-      color: '#16325c'
-    },
-    {
-      etiqueta: 'Pre-inscritos',
-      valor: fmt.format(t.preinscritos),
-      sub: 'Base de la convocatoria',
-      color: '#4f46e5'
-    },
-    {
-      etiqueta: 'Convocados',
-      valor: fmt.format(t.convocados),
-      sub: `<strong>${fmt1.format(t.pctConvocados)}%</strong> de los pre-inscritos`,
-      color: '#0891b2'
-    },
-    {
-      etiqueta: 'Asistencia',
-      valor: fmt.format(t.asistencia),
-      sub: `<strong>${fmt1.format(t.pctAsistencia)}%</strong> de los convocados`,
-      color: '#0d9488'
-    },
-    {
-      etiqueta: 'Formalizados',
-      valor: fmt.format(t.formalizados),
-      sub: `<strong>${fmt1.format(t.pctFormalizados)}%</strong> de los convocados`,
-      color: '#7c3aed'
-    },
-    {
-      etiqueta: 'Femenino',
-      valor: fmt.format(t.femenino),
-      sub: `<strong>${fmt1.format(t.pctFemenino)}%</strong> de las asistencias`,
-      color: COLORES.femenino
-    },
-    {
-      etiqueta: 'Masculino',
-      valor: fmt.format(t.masculino),
-      sub: `<strong>${fmt1.format(t.pctMasculino)}%</strong> de las asistencias`,
-      color: COLORES.masculino
-    }
+    { etiqueta: 'Núcleos', valor: fmt.format(t.nucleos), sub: esGeneral() ? 'Núcleos únicos en todas las semanas' : `Núcleos de la semana ${vista.semana}`, color: '#16325c' },
+    { etiqueta: 'Pre-inscritos', valor: fmt.format(t.preinscritos), sub: 'Base de la convocatoria', color: '#4f46e5' },
+    { etiqueta: 'Convocados', valor: fmt.format(t.convocados), sub: `<strong>${fmt1.format(t.pctConvocados)}%</strong> de los pre-inscritos`, color: '#0891b2' },
+    { etiqueta: 'Asistencia', valor: fmt.format(t.asistencia), sub: `<strong>${fmt1.format(t.pctAsistencia)}%</strong> de los convocados`, color: '#0d9488' },
+    { etiqueta: 'Formalizados', valor: fmt.format(t.formalizados), sub: `<strong>${fmt1.format(t.pctFormalizados)}%</strong> de los convocados`, color: '#7c3aed' },
+    { etiqueta: 'Femenino', valor: fmt.format(t.femenino), sub: `<strong>${fmt1.format(t.pctFemenino)}%</strong> de las asistencias`, color: COLORES.femenino },
+    { etiqueta: 'Masculino', valor: fmt.format(t.masculino), sub: `<strong>${fmt1.format(t.pctMasculino)}%</strong> de las asistencias`, color: COLORES.masculino }
   ];
 
   $('#kpis').innerHTML = tarjetas.map((tarjeta) => `
@@ -761,21 +773,9 @@ function renderPruebas() {
             </tr>
           </thead>
           <tbody>
-            <tr>
-              <th scope="row">Aprobados</th>
-              <td>${fmt.format(t[`${c}_aprobados_f`])}</td>
-              <td>${fmt.format(t[`${c}_aprobados_m`])}</td>
-            </tr>
-            <tr>
-              <th scope="row">Rechazados</th>
-              <td>${fmt.format(t[`${c}_rechazados_f`])}</td>
-              <td>${fmt.format(t[`${c}_rechazados_m`])}</td>
-            </tr>
-            <tr class="prueba-sexo-total">
-              <th scope="row">Evaluados</th>
-              <td>${fmt.format(t[`${c}_evaluados_f`])}</td>
-              <td>${fmt.format(t[`${c}_evaluados_m`])}</td>
-            </tr>
+            <tr><th scope="row">Aprobados</th><td>${fmt.format(t[`${c}_aprobados_f`])}</td><td>${fmt.format(t[`${c}_aprobados_m`])}</td></tr>
+            <tr><th scope="row">Rechazados</th><td>${fmt.format(t[`${c}_rechazados_f`])}</td><td>${fmt.format(t[`${c}_rechazados_m`])}</td></tr>
+            <tr class="prueba-sexo-total"><th scope="row">Evaluados</th><td>${fmt.format(t[`${c}_evaluados_f`])}</td><td>${fmt.format(t[`${c}_evaluados_m`])}</td></tr>
           </tbody>
         </table>
       </article>
@@ -950,9 +950,7 @@ function renderTabla() {
 
   const { campo, dir } = vista.orden;
   filas = filas.slice().sort((a, b) => {
-    if (campo === 'nucleo') {
-      return a.nucleo.localeCompare(b.nucleo, 'es') * dir;
-    }
+    if (campo === 'nucleo') return a.nucleo.localeCompare(b.nucleo, 'es') * dir;
     const diferencia = (Number(a[campo]) || 0) - (Number(b[campo]) || 0);
     return (diferencia * dir) || a.nucleo.localeCompare(b.nucleo, 'es');
   });
@@ -1086,12 +1084,10 @@ function renderAlertas() {
   const notas = $('#notasImpresion');
 
   if (!alertas.length) {
-    const vacio = `
-      <div class="alerta-ok">Sin inconsistencias: femenino + masculino coincide con la asistencia y las pruebas están dentro de los totales.</div>
-    `;
+    const vacio = `<div class="alerta-ok">Sin inconsistencias: femenino + masculino coincide con la asistencia y las pruebas están dentro de los totales.</div>`;
     if (contenedor) contenedor.innerHTML = vacio;
     if (contenedorValidacion) contenedorValidacion.innerHTML = vacio;
-    notas.innerHTML = '';
+    if (notas) notas.innerHTML = '';
     return;
   }
 
@@ -1121,18 +1117,21 @@ function renderAlertas() {
   if (contenedor) contenedor.innerHTML = detalle;
   if (contenedorValidacion) contenedorValidacion.innerHTML = detalle;
 
-  notas.innerHTML = `
-    <h3>Notas de validación</h3>
-    <ul>
-      ${Array.from(porNucleo.entries()).map(([, item]) => `<li><strong>${esc(item.nucleo)}:</strong> ${esc(item.mensajes.join(' '))}</li>`).join('')}
-    </ul>
-  `;
+  if (notas) {
+    notas.innerHTML = `
+      <h3>Notas de validación</h3>
+      <ul>
+        ${Array.from(porNucleo.entries()).map(([, item]) => `<li><strong>${esc(item.nucleo)}:</strong> ${esc(item.mensajes.join(' '))}</li>`).join('')}
+      </ul>
+    `;
+  }
 }
 
 function renderResumenAlertas() {
   const alertas = calcularAlertasLocal();
   const contenedor = $('#resumenAlertas');
   const boton = $('#btnVerAlertas');
+  if (!contenedor || !boton) return;
   if (!alertas.length) {
     contenedor.innerHTML = '<div class="alerta-ok">Sin inconsistencias: los totales de sexo, asistencia y pruebas coinciden con los datos registrados.</div>';
     boton.disabled = true;
@@ -1202,14 +1201,8 @@ function estadoDeNucleo(nombre) {
 
 function datosMapa(filas = filasBase()) {
   const porEstado = new Map(ESTADOS_VE.map((nombreEstado) => [nombreEstado, {
-    estado: nombreEstado,
-    nucleos: [],
-    preinscritos: 0,
-    convocados: 0,
-    asistencia: 0,
-    formalizados: 0,
-    femenino: 0,
-    masculino: 0
+    estado: nombreEstado, nucleos: [], preinscritos: 0, convocados: 0,
+    asistencia: 0, formalizados: 0, femenino: 0, masculino: 0
   }]));
   const sinEstado = [];
   for (const fila of filas) {
@@ -1267,10 +1260,7 @@ function conectarMapa() {
   contenedor.dataset.conectado = '1';
   contenedor.addEventListener('pointermove', (evento) => {
     const path = evento.target.closest('.mapa-estado');
-    if (!path) {
-      ocultarTooltipMapa();
-      return;
-    }
+    if (!path) { ocultarTooltipMapa(); return; }
     mostrarTooltipMapa(path, evento);
   });
   contenedor.addEventListener('pointerleave', ocultarTooltipMapa);
@@ -1301,11 +1291,7 @@ function mostrarTooltipMapa(path, evento) {
   const item = mapaDatos.lista.find((estadoMapa) => estadoMapa.estado === nombre);
   const tooltip = $('#mapaTooltip');
   if (nombre === 'Esequibo') {
-    tooltip.innerHTML = `
-      <strong>Esequibo</strong>
-      <span>Territorio en reclamación</span>
-      <small>No forma parte de los núcleos registrados</small>
-    `;
+    tooltip.innerHTML = `<strong>Esequibo</strong><span>Territorio en reclamación</span><small>No forma parte de los núcleos registrados</small>`;
   } else if (!item) {
     return;
   } else {
@@ -1356,14 +1342,8 @@ function mostrarDetalleEstado(nombre) {
   }
 
   const item = mapaDatos.lista.find((estadoMapa) => estadoMapa.estado === nombre);
-  if (!item) {
-    detalle.innerHTML = '';
-    detalle.hidden = true;
-    return;
-  }
-  const filas = item.nucleos
-    .slice()
-    .sort((a, b) => a.nucleo.localeCompare(b.nucleo, 'es'));
+  if (!item) { detalle.innerHTML = ''; detalle.hidden = true; return; }
+  const filas = item.nucleos.slice().sort((a, b) => a.nucleo.localeCompare(b.nucleo, 'es'));
   detalle.innerHTML = `
     <div class="mapa-detalle-head">
       <div>
@@ -1375,9 +1355,7 @@ function mostrarDetalleEstado(nombre) {
     ${filas.length ? `
       <div class="mapa-detalle-tabla">
         <table class="mini-tabla">
-          <thead>
-            <tr><th>Núcleo</th><th>Conv.</th><th>Asist.</th><th>Formal.</th><th>Fem.</th><th>Masc.</th></tr>
-          </thead>
+          <thead><tr><th>Núcleo</th><th>Conv.</th><th>Asist.</th><th>Formal.</th><th>Fem.</th><th>Masc.</th></tr></thead>
           <tbody>
             ${filas.map((fila) => `
               <tr>
@@ -1458,10 +1436,7 @@ async function actualizarMapa() {
 
   const etiquetas = $$('#mapaVenezuela .mapa-etiqueta');
   for (const etiqueta of etiquetas) {
-    if (etiqueta.dataset.estado === 'Esequibo') {
-      etiqueta.textContent = 'Esequibo';
-      continue;
-    }
+    if (etiqueta.dataset.estado === 'Esequibo') { etiqueta.textContent = 'Esequibo'; continue; }
     const item = lista.find((estadoMapa) => estadoMapa.estado === etiqueta.dataset.estado);
     etiqueta.textContent = item && item.convocados > 0 ? fmt.format(item.convocados) : '';
   }
@@ -1532,17 +1507,9 @@ function mostrarPanel(nombre) {
   });
   if (nombre === 'mapa') actualizarMapa();
   if (nombre === 'pruebas') renderPruebas();
-  if (nombre === 'resumen') {
-    renderKPIs();
-    renderInsights();
-  }
-  if (nombre === 'validacion') {
-    renderResumenAlertas();
-    renderAlertas();
-  }
-  if (nombre === 'capacidad') {
-    renderCapacidad();
-  }
+  if (nombre === 'resumen') { renderKPIs(); renderInsights(); }
+  if (nombre === 'validacion') { renderResumenAlertas(); renderAlertas(); }
+  if (nombre === 'capacidad') renderCapacidad();
 }
 
 function conectarTabs() {
@@ -1648,11 +1615,45 @@ function conectarSemanas() {
 }
 
 /* ---------------------------------------------------------
+   Restaurar compilado
+   --------------------------------------------------------- */
+
+function conectarRestaurar() {
+  const btn = $('#btnRestaurarCompilado');
+  if (!btn) return;
+  btn.addEventListener('click', async () => {
+    if (!confirm('¿Reemplazar los datos locales con el archivo compilado data/datos.json? Se perderán ediciones no exportadas.')) return;
+    try {
+      const respuesta = await fetch('/data/datos.json', { cache: 'no-store' });
+      if (!respuesta.ok) throw new Error('No se encontró data/datos.json');
+      const datos = await respuesta.json();
+      if (!datos || !Array.isArray(datos.nucleos)) throw new Error('Formato inválido');
+      localGuardar(datos);
+      localStorage.setItem(LOCAL_VERSION_KEY, String(datos.version || '1'));
+      estado = {
+        version: datos.version || 1,
+        meta: datos.meta,
+        nucleos: datos.nucleos,
+        semanas: Array.from(new Set(datos.nucleos.map((r) => Number(r.semana) || 1))).sort((a, b) => a - b),
+        resumen: calcularResumenLocalStore(datos.nucleos),
+        alertas: calcularAlertasLocalStore(datos.nucleos)
+      };
+      vista.semana = 'general';
+      renderTodo();
+      toast(`Compilado restaurado: ${fmt.format(datos.nucleos.length)} registros.`);
+    } catch (error) {
+      toast(error.message || 'No se pudo restaurar el compilado.', 'error');
+    }
+  });
+}
+
+/* ---------------------------------------------------------
    Guardado automático
    --------------------------------------------------------- */
 
 function marcarGuardado(valor) {
   const contenedor = $('#saveState');
+  if (!contenedor) return;
   contenedor.dataset.estado = valor;
   const texto = $('span', contenedor);
   if (texto) {
@@ -1731,6 +1732,7 @@ async function recargar() {
 
 function toast(mensaje, tipo = 'ok') {
   const contenedor = $('#toasts');
+  if (!contenedor) return;
   const elemento = document.createElement('div');
   elemento.className = `toast toast-${tipo}`;
   elemento.textContent = mensaje;
@@ -1759,10 +1761,7 @@ function conectarTabla() {
       fila.nucleo = input.value;
     } else {
       const numero = leerNumero(input.value);
-      if (Number.isNaN(numero)) {
-        programarCalculos();
-        return;
-      }
+      if (Number.isNaN(numero)) { programarCalculos(); return; }
       fila[input.dataset.campo] = numero;
     }
 
@@ -1772,9 +1771,7 @@ function conectarTabla() {
 
   cuerpo.addEventListener('focusin', (evento) => {
     const input = evento.target;
-    if (input.tagName === 'INPUT' && input.dataset.campo) {
-      input.dataset.previo = input.value;
-    }
+    if (input.tagName === 'INPUT' && input.dataset.campo) input.dataset.previo = input.value;
   });
 
   cuerpo.addEventListener('focusout', (evento) => {
@@ -1832,10 +1829,7 @@ function conectarTabla() {
     }
 
     if (boton.dataset.accion === 'duplicar') {
-      const cuerpoNuevo = {
-        semana: fila.semana,
-        nucleo: `${fila.nucleo.slice(0, 92)} (copia)`
-      };
+      const cuerpoNuevo = { semana: fila.semana, nucleo: `${fila.nucleo.slice(0, 92)} (copia)` };
       for (const campo of CAMPOS) cuerpoNuevo[campo] = fila[campo];
       try {
         const respuesta = await api('/api/nucleos', { method: 'POST', body: cuerpoNuevo });
@@ -1873,6 +1867,7 @@ function conectarTabla() {
 
 function conectarCapacidad() {
   const cuerpo = $('#cuerpoCapacidad');
+  if (!cuerpo) return;
 
   cuerpo.addEventListener('input', (evento) => {
     const input = evento.target;
@@ -1882,10 +1877,7 @@ function conectarCapacidad() {
     if (!fila) return;
 
     const numero = leerNumero(input.value);
-    if (Number.isNaN(numero)) {
-      renderCapacidad();
-      return;
-    }
+    if (Number.isNaN(numero)) { renderCapacidad(); return; }
     fila.capacidad = numero;
 
     renderCapacidad();
@@ -1894,9 +1886,7 @@ function conectarCapacidad() {
 
   cuerpo.addEventListener('focusin', (evento) => {
     const input = evento.target;
-    if (input.tagName === 'INPUT' && input.dataset.campo) {
-      input.dataset.previo = input.value;
-    }
+    if (input.tagName === 'INPUT' && input.dataset.campo) input.dataset.previo = input.value;
   });
 
   cuerpo.addEventListener('focusout', (evento) => {
@@ -2022,610 +2012,238 @@ function conectarAgregar() {
     error.textContent = '';
 
     if (!cuerpo.nucleo) {
-      error.textContent = 'Escribe el nombre del núcleo.';
+      error.textContent = 'El nombre del núcleo es obligatorio.';
       formulario.elements.nucleo.focus();
       return;
     }
-    if (!Number.isInteger(cuerpo.semana) || cuerpo.semana < 1 || cuerpo.semana > 999) {
-      error.textContent = 'La semana debe ser un número entero entre 1 y 999.';
+    if (!Number.isInteger(cuerpo.semana) || cuerpo.semana < 1) {
+      error.textContent = 'La semana debe ser un número entero mayor o igual a 1.';
       formulario.elements.semana.focus();
       return;
     }
-
-    const editando = nucleoEditandoId;
-    try {
-      const respuesta = editando
-        ? await api(`/api/nucleos/${encodeURIComponent(editando)}`, { method: 'PUT', body: cuerpo })
-        : await api('/api/nucleos', { method: 'POST', body: cuerpo });
-      dialogo.close();
-      toast(editando
-        ? `Núcleo "${respuesta.nucleo.nucleo}" actualizado.`
-        : `Núcleo "${respuesta.nucleo.nucleo}" agregado.`);
-      limpiarFiltros();
-      vista.semana = respuesta.nucleo.semana;
-      await recargar();
-      const tr = document.querySelector(`#cuerpoTabla tr[data-id="${respuesta.nucleo.id}"]`);
-      if (tr) {
-        tr.classList.add('recien');
-        tr.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        setTimeout(() => tr.classList.remove('recien'), 1600);
+    for (const campo of CAMPOS) {
+      const numero = leerNumero(cuerpo[campo]);
+      if (Number.isNaN(numero)) {
+        error.textContent = `El campo "${ETIQUETAS[campo] || campo}" debe ser un número entero mayor o igual a 0.`;
+        formulario.elements[campo].focus();
+        return;
       }
+      cuerpo[campo] = numero;
+    }
+
+    try {
+      if (nucleoEditandoId) {
+        await api(`/api/nucleos/${encodeURIComponent(nucleoEditandoId)}`, { method: 'PUT', body: cuerpo });
+        toast('Núcleo actualizado.', 'ok');
+      } else {
+        await api('/api/nucleos', { method: 'POST', body: cuerpo });
+        toast('Núcleo agregado.', 'ok');
+      }
+      dialogo.close();
+      limpiarFiltros();
+      await recargar();
     } catch (err) {
-      error.textContent = err.message || (editando ? 'No se pudo actualizar el núcleo.' : 'No se pudo agregar el núcleo.');
+      error.textContent = err.message || 'No se pudo guardar el núcleo.';
     }
   });
 }
 
+/* ---------------------------------------------------------
+   Metadatos (edición)
+   --------------------------------------------------------- */
+
 function conectarMeta() {
   const dialogo = $('#dlgMeta');
+  if (!dialogo) return;
   const formulario = $('#formMeta');
   conectarDialogo(dialogo);
 
   const abrir = () => {
+    formulario.reset();
+    $('#errorMeta').textContent = '';
     const meta = estado.meta || {};
     formulario.elements.institucion.value = meta.institucion || '';
     formulario.elements.titulo.value = meta.titulo || '';
     formulario.elements.proceso.value = meta.proceso || '';
     formulario.elements.fecha.value = meta.fecha || '';
-    $('#errorMeta').textContent = '';
+    if (formulario.elements.fuente) formulario.elements.fuente.value = meta.fuente || '';
     dialogo.showModal();
+    setTimeout(() => formulario.elements.proceso.focus(), 40);
   };
 
-  $('#chipProceso').addEventListener('click', abrir);
-  $('#chipFecha').addEventListener('click', abrir);
+  const botonAbrir = $('#btnEditarMeta');
+  if (botonAbrir) botonAbrir.addEventListener('click', abrir);
 
   formulario.addEventListener('submit', async (evento) => {
     evento.preventDefault();
     const datos = new FormData(formulario);
     const cuerpo = {};
-    for (const [clave, valor] of datos.entries()) cuerpo[clave] = valor;
+    for (const clave of ['institucion', 'titulo', 'proceso', 'fecha', 'fuente']) {
+      if (formulario.elements[clave]) cuerpo[clave] = String(datos.get(clave) || '').trim();
+    }
+    const error = $('#errorMeta');
+    error.textContent = '';
     try {
       const respuesta = await api('/api/meta', { method: 'PUT', body: cuerpo });
-      estado.meta = respuesta.meta;
-      renderMeta();
+      if (respuesta.meta) estado.meta = respuesta.meta;
       dialogo.close();
-      toast('Datos del reporte actualizados.');
+      renderMeta();
+      toast('Metadatos actualizados.', 'ok');
     } catch (err) {
-      $('#errorMeta').textContent = err.message || 'No se pudieron guardar los datos.';
+      error.textContent = err.message || 'No se pudieron guardar los metadatos.';
     }
   });
 }
 
 /* ---------------------------------------------------------
-   Importación
+   Exportación / importación
    --------------------------------------------------------- */
 
-function dividirLinea(linea, delimitador) {
-  const celdas = [];
-  let actual = '';
-  let entreComillas = false;
-
-  for (let i = 0; i < linea.length; i += 1) {
-    const caracter = linea[i];
-    if (entreComillas) {
-      if (caracter === '"') {
-        if (linea[i + 1] === '"') {
-          actual += '"';
-          i += 1;
-        } else {
-          entreComillas = false;
-        }
-      } else {
-        actual += caracter;
-      }
-    } else if (caracter === '"') {
-      entreComillas = true;
-    } else if (caracter === delimitador) {
-      celdas.push(actual);
-      actual = '';
-    } else {
-      actual += caracter;
-    }
-  }
-  celdas.push(actual);
-  return celdas.map((celda) => celda.trim());
-}
-
-function detectarDelimitador(linea) {
-  if (linea.includes('\t')) return '\t';
-  if (linea.includes(';')) return ';';
-  return ',';
-}
-
-const ORDEN_6 = { nucleo: 0, preinscritos: 1, convocados: 2, asistencia: 3, femenino: 4, masculino: 5 };
-
-const ORDEN_19 = {
-  nucleo: 0,
-  preinscritos: 1,
-  convocados: 2,
-  asistencia: 3,
-  formalizados: 4,
-  psico_aprobados_f: 5,
-  psico_aprobados_m: 6,
-  psico_rechazados_f: 7,
-  psico_rechazados_m: 8,
-  fisico_aprobados_f: 9,
-  fisico_aprobados_m: 10,
-  fisico_rechazados_f: 11,
-  fisico_rechazados_m: 12,
-  medico_aprobados_f: 13,
-  medico_aprobados_m: 14,
-  medico_rechazados_f: 15,
-  medico_rechazados_m: 16,
-  femenino: 17,
-  masculino: 18
-};
-
-const ORDEN_20 = {
-  semana: 0,
-  nucleo: 1,
-  preinscritos: 2,
-  convocados: 3,
-  asistencia: 4,
-  formalizados: 5,
-  psico_aprobados_f: 6,
-  psico_aprobados_m: 7,
-  psico_rechazados_f: 8,
-  psico_rechazados_m: 9,
-  fisico_aprobados_f: 10,
-  fisico_aprobados_m: 11,
-  fisico_rechazados_f: 12,
-  fisico_rechazados_m: 13,
-  medico_aprobados_f: 14,
-  medico_aprobados_m: 15,
-  medico_rechazados_f: 16,
-  medico_rechazados_m: 17,
-  femenino: 18,
-  masculino: 19
-};
-
-function mapearCabecera(celda) {
-  const clave = norm(celda);
-  if (!clave) return null;
-  if (clave.includes('semana')) return 'semana';
-  if (clave.includes('nucleo') || clave === 'nombre' || clave.includes('centro')) return 'nucleo';
-  if (clave.includes('preinscri') || clave.includes('pre inscri')) return 'preinscritos';
-  if (clave.includes('convocad')) return 'convocados';
-  if (clave.includes('asistencia') || clave === 'asistieron') return 'asistencia';
-  if (clave.includes('formaliz')) return 'formalizados';
-
-  const esPsico = clave.includes('psico') || clave.includes('psicolog');
-  const esFisico = clave.includes('fisic');
-  const esMedico = clave.includes('medic');
-  const aprobado = clave.includes('aprob');
-  const rechazado = clave.includes('rechaz') || clave.includes('reprob');
-  let sexo = null;
-  if (clave.includes('femenin') || clave.includes(' fem ') || clave.includes('mujer') || clave.includes('♀')) sexo = 'f';
-  if (clave.includes('masculin') || clave.includes(' masc ') || clave.includes('hombre') || clave.includes('♂')) sexo = 'm';
-  const prefijo = clave.startsWith('f ') || clave.endsWith(' f') ? 'f' : null;
-  if (!sexo && prefijo) sexo = prefijo;
-  const sufijoM = clave.endsWith(' m') ? 'm' : null;
-  if (!sexo && sufijoM) sexo = sufijoM;
-
-  if (esPsico && aprobado && sexo) return `psico_aprobados_${sexo}`;
-  if (esPsico && rechazado && sexo) return `psico_rechazados_${sexo}`;
-  if (esFisico && aprobado && sexo) return `fisico_aprobados_${sexo}`;
-  if (esFisico && rechazado && sexo) return `fisico_rechazados_${sexo}`;
-  if (esMedico && aprobado && sexo) return `medico_aprobados_${sexo}`;
-  if (esMedico && rechazado && sexo) return `medico_rechazados_${sexo}`;
-  if (clave.includes('femenin')) return 'femenino';
-  if (clave.includes('masculin')) return 'masculino';
-  return null;
-}
-
-function analizarDelimitado(texto) {
-  const lineas = texto.split(/\r?\n/).filter((linea) => linea.trim() !== '');
-  const resultado = { filas: [], errores: [], meta: null, columnas: null, formato: 'tabla', semana: importacion.semana };
-  if (!lineas.length) return resultado;
-
-  const delimitador = detectarDelimitador(lineas[0]);
-  const primera = dividirLinea(lineas[0], delimitador);
-  const mapeo = primera.map(mapearCabecera);
-  const reconocidas = mapeo.filter(Boolean).length;
-  const tieneCabecera = reconocidas >= 2 || mapeo[0] === 'nucleo';
-
-  let indices;
-  let inicio;
-  if (tieneCabecera) {
-    indices = {};
-    mapeo.forEach((campo, posicion) => {
-      if (campo && indices[campo] === undefined) indices[campo] = posicion;
+function conectarExportar() {
+  const btnJson = $('#btnExportarJson');
+  if (btnJson) {
+    btnJson.addEventListener('click', () => {
+      const datos = {
+        version: estado.version || 1,
+        meta: estado.meta,
+        nucleos: estado.nucleos
+      };
+      exportarArchivo(JSON.stringify(datos, null, 2), 'datos.json', 'application/json');
+      toast('JSON exportado.', 'ok');
     });
-    inicio = 1;
-  } else {
-    if (primera.length >= 20) indices = ORDEN_20;
-    else if (primera.length >= 19) indices = ORDEN_19;
-    else if (primera.length >= 13) {
-      resultado.errores.push('El formato antiguo de 13 columnas ya no se admite: las pruebas deben venir discriminadas por femenino y masculino. Usa el formato de 19 o 20 columnas.');
-      return resultado;
-    } else {
-      indices = ORDEN_6;
-    }
-    inicio = 0;
-  }
-  resultado.columnas = indices;
-
-  for (let i = inicio; i < lineas.length; i += 1) {
-    const celdas = dividirLinea(lineas[i], delimitador);
-    const nombre = String(celdas[indices.nucleo] == null ? '' : celdas[indices.nucleo]).trim();
-    if (norm(nombre) === 'totales' || norm(nombre) === 'total') continue;
-    const fila = { nucleo: nombre };
-    const posicionSemana = indices.semana;
-    fila.semana = posicionSemana === undefined ? null : leerNumero(celdas[posicionSemana]);
-    for (const campo of CAMPOS) {
-      const posicion = indices[campo];
-      const bruto = posicion === undefined ? '' : celdas[posicion];
-      fila[campo] = leerNumero(bruto);
-    }
-    fila.__linea = i + 1;
-    resultado.filas.push(fila);
   }
 
-  return resultado;
-}
-
-function analizarJSON(texto) {
-  const resultado = { filas: [], errores: [], meta: null, columnas: null, formato: 'json', semana: importacion.semana };
-  const datos = JSON.parse(texto);
-  let lista = null;
-  if (Array.isArray(datos)) lista = datos;
-  else if (datos && Array.isArray(datos.nucleos)) lista = datos.nucleos;
-  else if (datos && Array.isArray(datos.filas)) lista = datos.filas;
-
-  if (!lista) throw new Error('El JSON no contiene una lista de núcleos.');
-
-  resultado.meta = datos && !Array.isArray(datos) && datos.meta ? datos.meta : null;
-  lista.forEach((fila, i) => {
-    const objeto = fila && typeof fila === 'object' ? fila : {};
-    const nueva = {
-      nucleo: String(objeto.nucleo == null ? (objeto.nombre == null ? '' : objeto.nombre) : objeto.nucleo).trim(),
-      semana: objeto.semana === undefined ? null : leerNumero(objeto.semana),
-      __linea: i + 1
-    };
-    for (const campo of CAMPOS) nueva[campo] = leerNumero(objeto[campo]);
-    resultado.filas.push(nueva);
-  });
-  return resultado;
-}
-
-function validarImportacion(resultado) {
-  const vistos = new Set();
-  const semanaBase = Number(importacion.semana) || 1;
-  for (const fila of resultado.filas) {
-    const problemas = [];
-    if (!fila.nucleo) problemas.push('sin nombre de núcleo');
-    const semana = fila.semana === null || fila.semana === undefined ? semanaBase : fila.semana;
-    if (!Number.isInteger(semana) || semana < 1 || semana > 999) {
-      problemas.push('semana inválida');
-    }
-    fila.semana = semana;
-    for (const campo of CAMPOS) {
-      if (!Number.isFinite(fila[campo])) problemas.push(`${ETIQUETAS[campo].toLowerCase()} no es un número válido`);
-    }
-    if (fila.nucleo) {
-      const clave = `${norm(fila.nucleo)}|${semana}`;
-      if (vistos.has(clave)) problemas.push('núcleo repetido en el archivo para la misma semana');
-      vistos.add(clave);
-    }
-    fila.__error = problemas.length > 0;
-    if (problemas.length) {
-      resultado.errores.push(`Fila ${fila.__linea}: ${problemas.join(', ')}.`);
-    }
-  }
-  return resultado;
-}
-
-function procesarImportacion(texto) {
-  const limpio = String(texto || '').replace(/^\uFEFF/, '').trim();
-  let resultado = { filas: [], errores: [], meta: null, columnas: null, formato: null, semana: importacion.semana };
-
-  if (limpio) {
-    try {
-      if (limpio[0] === '{' || limpio[0] === '[') {
-        resultado = analizarJSON(limpio);
-      } else {
-        resultado = analizarDelimitado(limpio);
+  const btnCsv = $('#btnExportarCsv');
+  if (btnCsv) {
+    btnCsv.addEventListener('click', () => {
+      const filas = filasBase();
+      const cabecera = ['nucleo', 'semana', ...CAMPOS];
+      const lineas = [cabecera.join(',')];
+      for (const fila of filas) {
+        lineas.push([
+          `"${String(fila.nucleo || '').replace(/"/g, '""')}"`,
+          fila.semana,
+          ...CAMPOS.map((c) => Number(fila[c]) || 0)
+        ].join(','));
       }
-      if (!resultado.filas.length && !resultado.errores.length) {
-        resultado.errores.push('No se encontraron filas de datos para importar.');
-      } else if (resultado.filas.length) {
-        validarImportacion(resultado);
-      }
-    } catch (error) {
-      resultado.errores.push(error.message || 'No se pudo interpretar el contenido.');
-    }
+      exportarArchivo(lineas.join('\n'), 'reporte.csv', 'text/csv;charset=utf-8');
+      toast('CSV exportado.', 'ok');
+    });
   }
-
-  importacion = resultado;
-  renderPreview();
-}
-
-function renderPreview() {
-  const { filas, errores, columnas, formato } = importacion;
-  const validas = filas.filter((fila) => !fila.__error);
-  const resumen = $('#resumenImportar');
-  const preview = $('#previewImportar');
-  const boton = $('#btnConfirmarImportar');
-
-  if (!filas.length) {
-    resumen.textContent = 'Sin datos';
-    preview.innerHTML = '<p class="vacio">Pega los datos o carga un archivo para ver la vista previa.</p>';
-    boton.disabled = true;
-    return;
-  }
-
-  resumen.textContent = `${fmt.format(validas.length)} válida(s)${errores.length ? ` · ${fmt.format(errores.length)} error(es)` : ''}`;
-  boton.disabled = validas.length === 0 || errores.length > 0;
-
-  const nombresColumnas = columnas
-    ? Object.keys(columnas)
-      .sort((a, b) => columnas[a] - columnas[b])
-      .map((campo) => (campo === 'semana' ? 'SEMANA' : ETIQUETAS[campo].toUpperCase()))
-      .join(' · ')
-    : '';
-
-  const filasVisibles = validas.slice(0, 6);
-  const tabla = filasVisibles.length
-    ? `
-      <table class="mini-tabla mini-tabla-importar">
-        <thead>
-          <tr>
-            <th>Sem.</th>
-            <th>Núcleo</th>
-            ${CAMPOS.map((campo) => `<th>${ETIQUETAS_CORTAS[campo]}</th>`).join('')}
-          </tr>
-        </thead>
-        <tbody>
-          ${filasVisibles.map((fila) => `
-            <tr>
-              <td>${fmt.format(fila.semana)}</td>
-              <td>${esc(fila.nucleo)}</td>
-              ${CAMPOS.map((campo) => `<td>${Number.isFinite(fila[campo]) ? fmt.format(fila[campo]) : '—'}</td>`).join('')}
-            </tr>
-          `).join('')}
-        </tbody>
-      </table>
-      ${validas.length > filasVisibles.length ? `<p class="vacio">+ ${fmt.format(validas.length - filasVisibles.length)} fila(s) más…</p>` : ''}
-    `
-    : '<p class="vacio">No hay filas válidas.</p>';
-
-  const listaErrores = errores.length
-    ? `
-      <ul class="lista-errores">
-        ${errores.slice(0, 6).map((mensaje) => `<li>${esc(mensaje)}</li>`).join('')}
-        ${errores.length > 6 ? `<li>+ ${fmt.format(errores.length - 6)} error(es) más…</li>` : ''}
-      </ul>
-    `
-    : '';
-
-  preview.innerHTML = `
-    ${formato === 'json' ? '<p class="vacio" style="text-align:left;padding:0 0 8px">Origen: JSON</p>' : ''}
-    ${nombresColumnas ? `<p class="vacio" style="text-align:left;padding:0 0 8px">Columnas detectadas: ${esc(nombresColumnas)}</p>` : ''}
-    ${tabla}
-    ${listaErrores}
-  `;
 }
 
 function conectarImportar() {
   const dialogo = $('#dlgImportar');
+  if (!dialogo) return;
   const formulario = $('#formImportar');
-  const area = $('#textoImportar');
-  const semana = $('#semanaImportar');
   conectarDialogo(dialogo);
 
   const abrir = () => {
+    importacion = { filas: [], errores: [], meta: null, columnas: null, formato: null, semana: 1 };
     formulario.reset();
-    area.value = '';
     $('#errorImportar').textContent = '';
-    importacion = { filas: [], errores: [], meta: null, columnas: null, formato: null, semana: esGeneral() ? ultimaSemana() : vista.semana };
-    semana.value = importacion.semana;
-    renderPreview();
+    if ($('#previaImportar')) $('#previaImportar').innerHTML = '';
     dialogo.showModal();
-    setTimeout(() => area.focus(), 40);
   };
 
-  $('#btnImportar').addEventListener('click', abrir);
+  const botonAbrir = $('#btnImportar');
+  if (botonAbrir) botonAbrir.addEventListener('click', abrir);
 
-  const reprocesar = () => {
-    importacion.semana = Number(semana.value) || 1;
-    if (area.value.trim()) procesarImportacion(area.value);
-    else renderPreview();
-  };
-
-  semana.addEventListener('change', reprocesar);
-
-  area.addEventListener('input', () => {
-    $('#errorImportar').textContent = '';
-    if (temporizadorImportar) clearTimeout(temporizadorImportar);
-    temporizadorImportar = setTimeout(() => {
-      importacion.semana = Number(semana.value) || 1;
-      procesarImportacion(area.value);
-    }, 250);
-  });
-
-  $('#archivoImportar').addEventListener('change', async (evento) => {
-    const archivo = evento.target.files && evento.target.files[0];
-    if (!archivo) return;
-    try {
-      const buffer = await archivo.arrayBuffer();
-      let texto;
+  const archivo = formulario.elements.archivo;
+  if (archivo) {
+    archivo.addEventListener('change', async (evento) => {
+      const file = evento.target.files && evento.target.files[0];
+      if (!file) return;
       try {
-        texto = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
-      } catch (e) {
-        texto = new TextDecoder('windows-1252').decode(buffer);
+        const texto = await file.text();
+        const esJson = file.name.toLowerCase().endsWith('.json') || texto.trim().startsWith('{');
+        const contenedor = $('#previaImportar');
+        if (esJson) {
+          const datos = JSON.parse(texto);
+          if (!datos || !Array.isArray(datos.nucleos)) throw new Error('El JSON no contiene un arreglo "nucleos".');
+          importacion.filas = datos.nucleos;
+          importacion.meta = datos.meta || null;
+          importacion.formato = 'json';
+          if (contenedor) contenedor.innerHTML = `<p class="alerta-ok">${fmt.format(datos.nucleos.length)} registro(s) detectado(s) en JSON.</p>`;
+        } else {
+          const filas = texto.split(/\r?\n/).filter((l) => l.trim() !== '');
+          if (!filas.length) throw new Error('El archivo está vacío.');
+          const cabecera = filas[0].split(',').map((c) => norm(c.replace(/^"|"$/g, '')));
+          const colNucleo = cabecera.findIndex((c) => c.includes('nucleo'));
+          if (colNucleo === -1) throw new Error('No se encontró columna "nucleo".');
+          const colSemana = cabecera.findIndex((c) => c.includes('semana'));
+          const registros = [];
+          for (let i = 1; i < filas.length; i++) {
+            const celdas = filas[i].split(',').map((c) => c.replace(/^"|"$/g, '').trim());
+            const registro = {
+              nucleo: celdas[colNucleo] || '',
+              semana: colSemana !== -1 ? Number(celdas[colSemana]) || 1 : 1
+            };
+            for (const campo of CAMPOS) {
+              const idx = cabecera.findIndex((c) => norm(c) === norm(campo));
+              registro[campo] = idx !== -1 ? leerNumero(celdas[idx]) || 0 : 0;
+            }
+            if (registro.nucleo) registros.push(registro);
+          }
+          importacion.filas = registros;
+          importacion.formato = 'csv';
+          if (contenedor) contenedor.innerHTML = `<p class="alerta-ok">${fmt.format(registros.length)} registro(s) detectado(s) en CSV.</p>`;
+        }
+      } catch (error) {
+        $('#errorImportar').textContent = error.message || 'No se pudo leer el archivo.';
       }
-      area.value = texto;
-      importacion.semana = Number(semana.value) || 1;
-      procesarImportacion(texto);
-    } catch (error) {
-      $('#errorImportar').textContent = 'No se pudo leer el archivo.';
-    }
-    evento.target.value = '';
-  });
+    });
+  }
 
   formulario.addEventListener('submit', async (evento) => {
     evento.preventDefault();
-    if (temporizadorImportar) {
-      clearTimeout(temporizadorImportar);
-      importacion.semana = Number(semana.value) || 1;
-      procesarImportacion(area.value);
-    }
-    const modo = new FormData(formulario).get('modo') || 'fusionar';
     const error = $('#errorImportar');
     error.textContent = '';
-
-    const semanaBase = Number(semana.value) || 1;
-    const filas = importacion.filas
-      .filter((fila) => !fila.__error)
-      .map((fila) => {
-        const limpia = { nucleo: fila.nucleo, semana: fila.semana || semanaBase };
-        for (const campo of CAMPOS) limpia[campo] = fila[campo];
-        return limpia;
-      });
-
-    if (!filas.length) {
-      error.textContent = 'No hay filas válidas para importar.';
+    if (!importacion.filas.length) {
+      error.textContent = 'Primero selecciona un archivo válido.';
       return;
     }
-
-    if (modo === 'reemplazar') {
-      const confirmado = confirm('Se reemplazarán TODOS los datos actuales (todas las semanas) por los importados.\n\n¿Deseas continuar?');
-      if (!confirmado) return;
-    }
-
-    const boton = $('#btnConfirmarImportar');
-    boton.disabled = true;
-    boton.textContent = 'Importando…';
-
+    const datos = new FormData(formulario);
+    const modo = datos.get('modo') === 'reemplazar' ? 'reemplazar' : 'fusionar';
     try {
-      const respuesta = await api('/api/importar', {
-        method: 'POST',
-        body: { modo, filas, meta: importacion.meta, semana: semanaBase }
-      });
+      const respuesta = await api('/api/importar', { method: 'POST', body: { filas: importacion.filas, modo } });
       dialogo.close();
-      toast(`Importación completada: ${fmt.format(respuesta.agregados)} agregados y ${fmt.format(respuesta.actualizados)} actualizados.`);
-      if (respuesta.errores && respuesta.errores.length) {
-        toast(`${respuesta.errores.length} fila(s) fueron ignoradas por errores.`, 'error');
-      }
-      limpiarFiltros();
       await recargar();
+      toast(`Importación: ${fmt.format(respuesta.agregados || 0)} agregado(s), ${fmt.format(respuesta.actualizados || 0)} actualizado(s).`);
     } catch (err) {
-      error.textContent = err.message || 'No se pudo completar la importación.';
-      if (err.detalle && err.detalle.length) {
-        error.textContent += ' ' + err.detalle.slice(0, 3).join(' ');
-      }
-    } finally {
-      boton.disabled = false;
-      boton.textContent = 'Importar';
+      error.textContent = err.message || 'No se pudo importar.';
     }
   });
 }
 
 /* ---------------------------------------------------------
-   Exportar e imprimir
+   Inicialización
    --------------------------------------------------------- */
 
-function conectarExportar() {
-  $('#btnExportarCSV').addEventListener('click', () => {
-    window.location.href = `/api/exportar.csv?semana=${encodeURIComponent(vista.semana)}`;
-  });
-
-  $('#btnExportarJSON').addEventListener('click', () => {
-    window.location.href = `/api/exportar.json?semana=${encodeURIComponent(vista.semana)}`;
-  });
-
-  $('#btnImprimir').addEventListener('click', () => {
-    limpiarFiltros();
-    vista.orden = { campo: 'nucleo', dir: 1 };
-    renderTabla();
-    if (panelActivo !== 'nucleos') {
-      panelAntesImpresion = panelActivo;
-      mostrarPanel('nucleos');
-    }
-    setTimeout(() => window.print(), 80);
-  });
-}
-
-/* ---------------------------------------------------------
-   Respaldos
-   --------------------------------------------------------- */
-
-function conectarRespaldos() {
-  const dialogo = $('#dlgRespaldos');
-  const lista = $('#listaRespaldos');
-  conectarDialogo(dialogo);
-
-  $('#btnRespaldos').addEventListener('click', async () => {
-    lista.innerHTML = '<p class="vacio">Cargando respaldos…</p>';
-    dialogo.showModal();
-    try {
-      const respuesta = await api('/api/respaldos');
-      if (!respuesta.respaldos.length) {
-        lista.innerHTML = '<p class="vacio">Todavía no hay respaldos. Se crearán al guardar cambios.</p>';
-        return;
-      }
-      lista.innerHTML = respuesta.respaldos.map((respaldo) => `
-        <div class="respaldo">
-          <div>
-            <strong>${esc(selloLegible(respaldo.fecha))}</strong>
-            <small>${esc(respaldo.archivo)} · ${fmt1.format(respaldo.bytes / 1024)} KB</small>
-          </div>
-          <button class="btn" type="button" data-restaurar="${esc(respaldo.archivo)}">Restaurar</button>
-        </div>
-      `).join('');
-    } catch (error) {
-      lista.innerHTML = `<p class="vacio">${esc(error.message)}</p>`;
-    }
-  });
-
-  lista.addEventListener('click', async (evento) => {
-    const boton = evento.target.closest('button[data-restaurar]');
-    if (!boton) return;
-    const confirmado = confirm('Se reemplazarán los datos actuales con este respaldo.\n\n¿Deseas continuar?');
-    if (!confirmado) return;
-    boton.disabled = true;
-    try {
-      await api('/api/respaldos/restaurar', { method: 'POST', body: { archivo: boton.dataset.restaurar } });
-      dialogo.close();
-      limpiarFiltros();
-      toast('Respaldo restaurado.');
-      await recargar();
-    } catch (error) {
-      toast(error.message || 'No se pudo restaurar el respaldo.', 'error');
-      boton.disabled = false;
-    }
-  });
-}
-
-/* ---------------------------------------------------------
-   Inicio
-   --------------------------------------------------------- */
-
-function conectarTodo() {
+async function init() {
   conectarTabs();
+  conectarImpresion();
   conectarSemanas();
+  conectarRestaurar();
   conectarTabla();
   conectarCapacidad();
   conectarFiltros();
   conectarAgregar();
   conectarMeta();
-  conectarImportar();
   conectarExportar();
-  conectarRespaldos();
-  conectarImpresion();
+  conectarImportar();
   conectarListaMapa();
-}
 
-async function iniciar() {
-  conectarTodo();
   try {
-    estado = await api('/api/estado');
-    vista.semana = ultimaSemana();
+    const datos = await api('/api/estado');
+    estado = datos;
+    const semanas = semanasDisponibles();
+    vista.semana = semanas.length ? semanas[semanas.length - 1] : 'general';
     renderTodo();
+    mostrarPanel('resumen');
   } catch (error) {
-    toast('No se pudieron cargar los datos. Verifica que el servidor esté activo.', 'error');
-    $('#kpis').innerHTML = `<article class="kpi"><p class="kpi-etiqueta">Sin conexión</p><p class="kpi-sub">${esc(error.message)}</p></article>`;
+    toast(error.message || 'No se pudieron cargar los datos.', 'error');
   }
 }
 
-iniciar();
+document.addEventListener('DOMContentLoaded', init);
